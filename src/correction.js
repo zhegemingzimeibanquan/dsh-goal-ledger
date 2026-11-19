@@ -304,6 +304,9 @@ export class LiveScorer {
     this.current = null
     /** turn index → { distance: number|null, scorable: boolean } */
     this.scores = new Map()
+    /** Goal lifecycle, mirroring the offline reader's exclusions. */
+    this.paused = false
+    this.completed = false
   }
 
   /**
@@ -311,10 +314,46 @@ export class LiveScorer {
    *
    * An explicit goal beats the first user message: it is the wording the user
    * chose to persist, and the session may have opened with setup chatter.
+   *
+   * `force: true` is reserved for the one legitimate re-anchor: the user edited
+   * the goal. A conversational message must never do it — letting the anchor
+   * follow the conversation means drift becomes undetectable by construction.
    */
-  setObjective(text) {
+  setObjective(text, { force = false } = {}) {
     const t = String(text ?? '').trim()
-    if (t && !this.objectiveText) this.objectiveText = t.slice(0, 6000)
+    if (!t) return
+    if (!force && this.objectiveText) return
+    const next = t.slice(0, 6000)
+    if (next === this.objectiveText) return
+    // A new anchor invalidates the cached vector: judging new turns against the
+    // old wording is exactly the offline bug this re-anchor exists to avoid.
+    this.objectiveText = next
+    this.objectiveVec = null
+    this.objectivePromise = null
+  }
+
+  /**
+   * Fold a live `goal/change`.
+   *
+   * create/edit move the anchor; pause/complete stop nagging. Deliberate: a
+   * paused goal is not being served, so its turns say nothing about drift, and
+   * a completed goal needs no correction at all.
+   */
+  applyGoalChange(operation, goal) {
+    const g = goal ?? {}
+    if (operation === 'create') {
+      this.setObjective(g.objective, { force: true })
+      this.paused = false
+      this.completed = false
+    } else if (operation === 'edit') {
+      this.setObjective(g.objective, { force: true })
+    } else if (operation === 'pause') {
+      this.paused = true
+    } else if (operation === 'resume') {
+      this.paused = false
+    } else if (operation === 'complete') {
+      this.completed = true
+    }
   }
 
   /**
@@ -327,6 +366,11 @@ export class LiveScorer {
   observe(event) {
     const type = event?.type
     const data = event?.data ?? {}
+
+    if (type === 'goal/change') {
+      this.applyGoalChange(data.operation, data.goal)
+      return null
+    }
 
     if (type === 'user/message') {
       const raw = textOf(data)
@@ -362,6 +406,12 @@ export class LiveScorer {
         this.scores.set(turn, { distance: null, scorable: false })
         return null
       }
+      // Same exclusion as the offline ledger: paused or finished goals produce
+      // no distance, so no streak and no correction.
+      if (this.paused || this.completed) {
+        this.scores.set(turn, { distance: null, scorable: false })
+        return null
+      }
       return this.scoreTurn(turn, text)
     }
 
@@ -379,7 +429,9 @@ export class LiveScorer {
     for (const event of events ?? []) {
       const type = event?.type
       const data = event?.data ?? {}
-      if (type === 'user/message' && !this.objectiveText) {
+      if (type === 'goal/change') {
+        this.applyGoalChange(data.operation, data.goal)
+      } else if (type === 'user/message' && !this.objectiveText) {
         const raw = textOf(data)
         if (raw.startsWith('Additional workspace root instructions.') || raw.startsWith('<system-reminder>')) continue
         const txt = cleanUserText(raw)
@@ -405,10 +457,15 @@ export class LiveScorer {
     try {
       if (!this.objectiveText) return null
       if (!this.objectiveVec) {
-        this.objectivePromise ??= this.embed([this.objectiveText]).then(v => v[0] ?? null)
+        // Capture the anchor the vector is computed for. An edit landing while
+        // the embed is in flight must not have its answer cached against the
+        // new anchor — that would silently re-introduce the stale-wording bug.
+        const anchor = this.objectiveText
+        this.objectivePromise ??= this.embed([anchor]).then(v => (this.objectiveText === anchor ? v[0] ?? null : null))
         this.objectiveVec = await this.objectivePromise
       }
       if (!this.objectiveVec) return null
+      if (this.paused || this.completed) return null
       const [vec] = await this.embed([text])
       if (!vec) return null
       const distance = Math.round(cosineDistance(this.objectiveVec, vec) * 10000) / 10000

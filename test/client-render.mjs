@@ -38,7 +38,7 @@ const snapshot = {
   sessionsDir: 'C:\\Users\\example\\.dsh\\sessions',
   sessionsScanned: 34,
   readErrors: [],
-  totals: { goals: 27, turns: 207, calls: 6165, failedCalls: 81, explicitGoals: 2, completedGoals: 2 },
+  totals: { goals: 27, turns: 207, calls: 6165, failedCalls: 81, explicitGoals: 2, completedGoals: 2, editedGoals: 1, excludedTurns: 3 },
   keySource: 'credentials',
   distanceAvailable: true,
   distanceError: null,
@@ -85,9 +85,21 @@ const snapshot = {
     ],
     linkRules: { maxDistance: 0.42, maxDegree: 3 },
     items: [
-      { goalId: 'g1', objective: '你在 C:\\Project\\dms-frontend 仓库工作', meanDistance: 0.493, turnCount: 20, totalCalls: 500, failedCalls: 20, sessionStartedAt: 1761000000000 },
-      { goalId: 'g2', objective: '只读复核员，检查落库', meanDistance: 0.211, turnCount: 9, totalCalls: 120, failedCalls: 2, sessionStartedAt: 1762000000000 },
-      { goalId: 'g3', objective: '长技术任务，天然漂移', meanDistance: 0.712, turnCount: 31, totalCalls: 900, failedCalls: 40, sessionStartedAt: 1763000000000 }
+      { goalId: 'g1', objective: '你在 C:\\Project\\dms-frontend 仓库工作', meanDistance: 0.493, turnCount: 20, totalCalls: 500, failedCalls: 20, sessionStartedAt: 1761000000000, excludedTurns: 3, excludedBy: { paused: 1, 'post-complete': 2 }, lowSample: false, versions: [{ revision: 1, objective: '你在 C:\\Project\\dms-frontend 仓库工作', turns: 20, scorableTurns: 17, meanDistance: 0.493 }] },
+      // One scored turn out of nine: the band would print "聚焦" as if it
+      // measured something, so the row must mark the sample as thin.
+      { goalId: 'g2', objective: '只读复核员，检查落库', meanDistance: 0.211, turnCount: 9, totalCalls: 120, failedCalls: 2, sessionStartedAt: 1762000000000, excludedTurns: 7, excludedBy: { 'pre-goal': 2, 'post-complete': 5 }, lowSample: true, scorableTurns: 1, versions: [{ revision: 1, objective: '只读复核员，检查落库', turns: 9, scorableTurns: 1, meanDistance: 0.211 }] },
+      // An edited goal: two anchors, so the drift table must show both segments
+      // instead of one blended number.
+      {
+        goalId: 'g3', objective: '长技术任务，天然漂移（改：只保留后端部分）', meanDistance: 0.712,
+        turnCount: 31, totalCalls: 900, failedCalls: 40, sessionStartedAt: 1763000000000,
+        edited: true, excludedTurns: 0,
+        versions: [
+          { revision: 1, objective: '长技术任务，天然漂移', turns: 18, scorableTurns: 18, meanDistance: 0.83 },
+          { revision: 5, objective: '长技术任务，天然漂移（改：只保留后端部分）', turns: 13, scorableTurns: 13, meanDistance: 0.55 }
+        ]
+      }
     ],
     worstTurns: [
       { distance: 0.812, turn: 7, calls: 31, objective: '你在 C:\\Project\\dms-frontend 仓库工作', preview: '先看一下目录结构' }
@@ -398,6 +410,36 @@ check('cluster row expands', /原始错误样本/.test(text()) && /turn 3/.test(
 await click('目标漂移')
 check('drift tab', /目标漂移（排序信号/.test(text()))
 check('drift rows + bands', /严重漂移/.test(text()) && /0\.712/.test(text()))
+// An edited objective must be shown as its two segments, not only as the
+// blended 0.712 — otherwise "drifted before the edit" and "drifted after it"
+// are indistinguishable, which is the whole point of tracking versions.
+check('drift table names the edit', /中途改过目标/.test(text()))
+check('drift table shows per-version segments', /0\.830/.test(text()) && /0\.550/.test(text()))
+check('drift table marks the current objective', /现行/.test(text()))
+// Excluded turns are counted out loud; a silently reduced denominator would
+// read as a cleaner session than the one that happened. Rows are sorted by
+// distance, so collect every cell in that column rather than assuming order.
+check('drift table counts unscored turns', /未计分/.test(text()))
+const excludedCells = [...window.document.querySelectorAll('td')]
+  .filter(td => (td.getAttribute('title') ?? '').includes('不参与距离'))
+  .map(td => td.textContent)
+check('unscored cells show counts with an explanation',
+  excludedCells.length === 3 && excludedCells.includes('3') && excludedCells.includes('—'),
+  JSON.stringify(excludedCells))
+check('the count explains that failures still count',
+  [...window.document.querySelectorAll('td')]
+    .some(td => (td.getAttribute('title') ?? '').includes('工具失败')))
+// A mean over 1 scored turn must not read like a measurement: g2 carries an
+// asterisk and a tooltip saying the sample is thin.
+check('thin sample is marked', /\*/.test(text()))
+const starred = [...window.document.querySelectorAll('td')]
+  .filter(td => td.querySelector('sup'))
+  .map(td => td.getAttribute('title') ?? '')
+check('thin sample explains itself', starred.length === 1 && /样本太薄|样本不足/.test(starred[0]),
+  JSON.stringify(starred))
+check('drift copy explains why explicit goals have small denominators',
+  /目标建立之前|完成后/.test(text()))
+check('stat cards mention edited goals', /改过 1/.test(text()), text().slice(0, 160))
 
 // --- worst turns -----------------------------------------------------------
 await click('漂移轮次')

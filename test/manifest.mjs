@@ -12,11 +12,13 @@ function makeReader(asarPath) {
   const fd = fs.openSync(asarPath, 'r')
   const b = Buffer.alloc(16)
   fs.readSync(fd, b, 0, 16, 0)
+  // Pickle: [0]=size-of-size, [12]=JSON string length. ([8] is the padded
+  // payload size; the padding it implies is discovered by baseOffset below.)
   const hs = b.readUInt32LE(12)
   const hb = Buffer.alloc(hs)
   fs.readSync(fd, hb, 0, hs, 16)
   const header = JSON.parse(hb.toString('utf8'))
-  const base = 16 + hs
+  const base = baseOffset(fd, header)
   const find = (p) => {
     let n = header
     for (const part of p.split('/').filter(Boolean)) {
@@ -32,6 +34,55 @@ function makeReader(asarPath) {
     fs.readSync(fd, buf, 0, n.size, base + Number(n.offset))
     return buf.toString('utf8')
   }
+}
+
+/**
+ * Where the file data region starts, found by calibration, not by formula.
+ *
+ * The naive `16 + headerStringSize` is off by however many padding bytes the
+ * writer put after the header JSON, and that number is not stable across DSH
+ * builds: this installation pads 28 bytes where the original formula assumed 0,
+ * which shifted every read and made each file come back as a JSON fragment with
+ * a few stray characters in front. Rather than trade one constant for another,
+ * anchor on a file whose content is known: offsets are relative to the data
+ * region, so the shift that makes `/dsh/package.json` parse as JSON with a
+ * `name` is the right shift for every other file in the archive. Probing a
+ * bounded window around the two plausible header sizes costs one small read per
+ * candidate; a genuinely different layout falls back to the old formula and
+ * surfaces as a normal SKIP instead of a crash.
+ */
+function baseOffset(fd, header) {
+  const file = (() => {
+    let n = header
+    for (const part of ['dsh', 'package.json']) {
+      if (!n.files || !n.files[part]) return null
+      n = n.files[part]
+    }
+    return n.files || n.offset === undefined ? null : n
+  })()
+  const strLen = (() => {
+    const b = Buffer.alloc(16)
+    fs.readSync(fd, b, 0, 16, 0)
+    return b.readUInt32LE(12)
+  })()
+  if (file) {
+    const size = Math.min(Number(file.size), 8192)
+    const buf = Buffer.alloc(size)
+    // A few bytes either way of the two plausible bases is plenty.
+    for (let cand = 16 + strLen - 8; cand <= 16 + strLen + 64; cand++) {
+      fs.readSync(fd, buf, 0, size, cand + Number(file.offset))
+      const txt = buf.toString('utf8')
+      if (!txt.trimStart().startsWith('{')) continue
+      try {
+        const parsed = JSON.parse(txt)
+        if (parsed && parsed.name) return cand
+      } catch {
+        // Partial read of a bigger manifest: require at least the name field.
+        if (/^\s*\{\s*"name"\s*:/m.test(txt)) return cand
+      }
+    }
+  }
+  return 16 + strLen
 }
 
 let read

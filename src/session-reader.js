@@ -117,11 +117,132 @@ export async function readSessionLog(path) {
 }
 
 /**
+ * Apply one non-create `goal/change` to its goal.
+ *
+ * Real logs (verified 2026-11-19) emit five operations: create / edit / pause /
+ * resume / complete. Before this, only create and complete were read, so an
+ * edited objective was silently judged against the stale wording — every turn
+ * after the edit ranked as drifted. That was the ledger's largest false
+ * positive, and the reason this fold exists.
+ *
+ * `edit` only starts a new version when the objective TEXT changed. An edit can
+ * bump `revision` with identical wording (both real edits on this machine did
+ * exactly that); a version must mean a new anchor or the per-segment scores
+ * become decoration.
+ */
+export function applyGoalChange(goal, operation, g, at) {
+  if (operation === 'edit') {
+    const text = g.objective ?? ''
+    goal.objective = text
+    const last = goal.versions[goal.versions.length - 1]
+    if (String(last.objective ?? '') !== String(text)) {
+      goal.versions.push({ objective: text, revision: g.revision ?? null, at })
+    }
+  } else if (operation === 'pause') {
+    goal.pauseWindows.push({ from: at, to: null })
+  } else if (operation === 'resume') {
+    // Close the innermost still-open window.
+    for (let i = goal.pauseWindows.length - 1; i >= 0; i--) {
+      if (goal.pauseWindows[i].to === null) {
+        goal.pauseWindows[i].to = at
+        break
+      }
+    }
+  } else if (operation === 'complete') {
+    goal.completedAt = at ?? goal.completedAt
+    goal.finalPhase = g.phase ?? 'complete'
+    // A goal that ends while paused cannot leave a window dangling open forever.
+    for (const w of goal.pauseWindows) {
+      if (w.to === null) w.to = goal.completedAt ?? null
+    }
+  }
+}
+
+/** Was `time` inside one of this goal's paused windows? */
+export function isPausedAt(goal, time) {
+  if (typeof time !== 'number') return false
+  for (const w of goal.pauseWindows ?? []) {
+    if (typeof w.from !== 'number' || time < w.from) continue
+    if (w.to === null || time < w.to) return true
+  }
+  return false
+}
+
+/** Index of the objective version that was active when `time` began. */
+export function activeVersionAt(goal, time) {
+  const versions = goal.versions ?? []
+  let idx = 0
+  if (typeof time !== 'number') return idx
+  for (let i = 0; i < versions.length; i++) {
+    const at = versions[i].at
+    if (typeof at === 'number' && at <= time) idx = i
+    else break
+  }
+  return idx
+}
+
+/**
+ * Distribute session turns across the goals' time windows.
+ *
+ * Each turn belongs to the goal whose creation window contains the turn's start
+ * (`[createdAt, nextGoal.createdAt)`). Exclusions are decided by OVERLAP, not
+ * by which side of the boundary the start falls on:
+ *
+ * - `pre-goal` only when the turn ENDED before the objective existed. The turn
+ *   in which the agent calls `create_goal` starts seconds before that event —
+ *   excluding it would drop exactly the work that established the goal, which
+ *   is how a whole goal's first turns went missing in earlier ledgers.
+ * - `post-complete` when the turn started after the goal was done.
+ * - `paused` when the turn started inside a paused window.
+ *
+ * Excluded turns are never dropped from the goal: their tool failures still
+ * count, because a failure is a fact about what happened regardless of whether
+ * it says anything about drift from THIS objective.
+ */
+function assignTurns(goals, turns) {
+  const sorted = [...goals].sort((a, b) => (a.createdAt ?? -Infinity) - (b.createdAt ?? -Infinity))
+  if (!sorted.length) return
+  const windows = sorted.map((g, i) => ({
+    goal: g,
+    lo: typeof g.createdAt === 'number' ? g.createdAt : -Infinity,
+    hi: i + 1 < sorted.length && typeof sorted[i + 1].createdAt === 'number'
+      ? sorted[i + 1].createdAt
+      : Infinity
+  }))
+  for (const turn of turns) {
+    const started = typeof turn.started === 'number' ? turn.started : -Infinity
+    let win = windows.find(w => started >= w.lo && started < w.hi)
+    if (!win) win = windows[0] // everything before the first goal, or untimed
+    const g = win.goal
+    const createdAt = typeof g.createdAt === 'number' ? g.createdAt : -Infinity
+    let excluded = null
+    const ended = typeof turn.ended === 'number' ? turn.ended : started
+    if (started < createdAt && ended <= createdAt) {
+      excluded = 'pre-goal'
+    } else if (typeof g.completedAt === 'number' && started >= g.completedAt) {
+      excluded = 'post-complete'
+    } else if (isPausedAt(g, turn.started)) {
+      excluded = 'paused'
+    }
+    turn.excluded = excluded
+    // The creating turn is scored against version 0, which is what it served.
+    turn.versionIndex = activeVersionAt(g, turn.started)
+    g.turns.push(turn)
+  }
+}
+
+/**
  * Build goal + turn trajectories from a session's event stream.
  *
  * Most sessions never call `create_goal`, so an explicit goal is the exception.
  * For the rest the first real user ask becomes the anchor (`source: 'derived'`)
  * — it is what the user actually wanted, and the only stable anchor available.
+ *
+ * With explicit goals, a session can carry several (observed: create → complete
+ * → create → edit → pause → resume → complete, revisions 1→8). Every goal is
+ * returned with its own turns; scoring pairs each turn with the objective
+ * version active at its start time, so an edited goal is measured against the
+ * wording that was in force, not the original one.
  */
 export function buildSession(events) {
   const header = events.find(e => e.type === 'session')
@@ -135,7 +256,7 @@ export function buildSession(events) {
   }
 
   const goals = []
-  let currentGoal = null
+  const goalsById = new Map()
   const turns = []
   let turn = null
   const pendingCalls = new Map()
@@ -146,19 +267,29 @@ export function buildSession(events) {
 
     if (t === 'goal/change') {
       const g = data.goal ?? {}
-      if (data.operation === 'create') {
-        currentGoal = {
+      const at = typeof e.time === 'number' ? e.time : null
+      if (data.operation === 'create' && g.id && !goalsById.has(g.id)) {
+        const goal = {
           id: g.id,
           objective: g.objective ?? '',
-          createdAt: e.time,
+          versions: [{ objective: g.objective ?? '', revision: g.revision ?? 1, at }],
+          pauseWindows: [],
+          createdAt: at,
           completedAt: null,
           source: 'explicit',
           turns: []
         }
-        goals.push(currentGoal)
-      } else if (data.operation === 'complete' && currentGoal) {
-        currentGoal.completedAt = e.time
-        currentGoal.finalPhase = g.phase ?? 'complete'
+        goals.push(goal)
+        goalsById.set(g.id, goal)
+      } else {
+        const known = g.id ? goalsById.get(g.id) : null
+        const goal = known ?? goals[goals.length - 1]
+        if (goal) {
+          // A `create` replayed for a goal already seen (session restored, or a
+          // durable event re-emitted) still carries the CURRENT objective — so
+          // adopt it the way an edit would instead of silently dropping it.
+          applyGoalChange(goal, data.operation === 'create' && known ? 'edit' : data.operation, g, at)
+        }
       }
     } else if (t === 'turn/start') {
       turn = {
@@ -207,13 +338,18 @@ export function buildSession(events) {
     }
   }
 
-  if (currentGoal) {
-    currentGoal.turns = turns
-    currentGoal.sessionId = session.id
-    currentGoal.cwd = session.cwd
+  if (goals.length) {
+    assignTurns(goals, turns)
+    for (const g of goals) {
+      g.sessionId = session.id
+      g.cwd = session.cwd
+    }
     return { session, goals }
   }
 
+  // No explicit goal: derive one anchor from the first real user ask. Nothing
+  // here re-anchors on later user messages by design — the README documents
+  // that letting the anchor drift with conversation is worse than a stale one.
   const firstUser = turns.find(x => x.user)?.user ?? ''
   if (!firstUser) return { session, goals: [] }
   return {
@@ -221,10 +357,12 @@ export function buildSession(events) {
     goals: [{
       id: `derived-${session.id}`,
       objective: firstUser.slice(0, 1500),
+      versions: [{ objective: firstUser.slice(0, 1500), revision: null, at: turns[0]?.started ?? null }],
+      pauseWindows: [],
       createdAt: turns[0]?.started,
       completedAt: null,
       source: 'derived',
-      turns,
+      turns: turns.map(t => ({ ...t, excluded: null, versionIndex: 0 })),
       sessionId: session.id,
       cwd: session.cwd
     }]
@@ -278,7 +416,11 @@ export async function collectGoals(sessionsDir, options = {}) {
       if (!g.turns.length) continue
       items.push({
         goalId: g.id,
+        // The LATEST wording: what the user ended up asking for.
         objective: g.objective,
+        // Every wording, with the time it came into force. Scoring pairs each
+        // turn with the version active at the turn's start.
+        versions: g.versions,
         source: g.source,
         completed: g.completedAt !== null,
         createdAt: g.createdAt,
@@ -286,6 +428,7 @@ export async function collectGoals(sessionsDir, options = {}) {
         sessionId: g.sessionId,
         cwd: g.cwd,
         turnCount: g.turns.length,
+        excludedTurns: g.turns.filter(t => t.excluded).length,
         failedCalls: g.turns.reduce((s, t) => s + t.failed, 0),
         totalCalls: g.turns.reduce((s, t) => s + t.calls, 0),
         turns: g.turns

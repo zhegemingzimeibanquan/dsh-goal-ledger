@@ -269,7 +269,26 @@ export async function probeEmbedding({ baseUrl, model, key, timeoutMs = 20000 })
 }
 
 /**
+ * Objective versions a goal carries, with a fallback for older data.
+ *
+ * A goal edited mid-session is several anchors, not one: pairing every turn
+ * with the ORIGINAL wording judged post-edit work against a question the user
+ * had already stopped asking — the largest false-positive source in earlier
+ * ledgers. Items collected before versions existed get a single implicit one.
+ */
+export function goalVersions(goal) {
+  const vs = Array.isArray(goal.versions) && goal.versions.length ? goal.versions : null
+  return vs ?? [{ objective: goal.objective ?? '', revision: null, at: null }]
+}
+
+/**
  * Embed and score every goal.
+ *
+ * Each objective VERSION is embedded once; every turn is scored against the
+ * version that was active when the turn started. Turns the reader marked
+ * `excluded` (paused windows, post-completion, pre-goal, tool-only) are never
+ * embedded and never enter the mean — the embed call would be wasted and the
+ * distance meaningless. Their tool failures still count upstream.
  *
  * @param items        goals from collectGoals()
  * @param options.key  API key
@@ -288,14 +307,18 @@ export async function scoreGoals(items, options = {}) {
 
   const work = []
   const scorable = new Map()
+  const versionsOf = items.map(goalVersions)
   for (let gi = 0; gi < items.length; gi++) {
     const goal = items[gi]
-    work.push({ kind: 'goal', gi, ti: -1, text: (goal.objective ?? '').slice(0, 6000) || '(empty objective)' })
+    versionsOf[gi].forEach((v, vi) => {
+      work.push({ kind: 'version', gi, vi, ti: -1, text: String(v.objective ?? '').slice(0, 6000) || '(empty objective)' })
+    })
     const turns = goal.turns ?? []
     for (let ti = 0; ti < turns.length; ti++) {
       const { text, scorable: ok } = turnText(turns[ti])
-      scorable.set(`${gi}:${ti}`, ok)
-      if (ok) work.push({ kind: 'turn', gi, ti, text })
+      const included = ok && !turns[ti].excluded
+      scorable.set(`${gi}:${ti}`, included)
+      if (included) work.push({ kind: 'turn', gi, ti, text })
     }
   }
 
@@ -326,21 +349,23 @@ export async function scoreGoals(items, options = {}) {
     }
   }
 
-  const goalIndex = new Map()
+  const versionIndex = new Map()
   work.forEach((w, i) => {
-    if (w.kind === 'goal') goalIndex.set(w.gi, i)
+    if (w.kind === 'version') versionIndex.set(`${w.gi}:${w.vi}`, i)
   })
   const turnIndex = new Map()
   work.forEach((w, i) => {
     if (w.kind === 'turn') turnIndex.set(`${w.gi}:${w.ti}`, i)
   })
 
-  // Goal objective vectors, in item order. These were embedded above as part of
-  // the normal scoring work, so the link layer below costs no extra API calls.
+  // Goal objective vectors, in item order — the FINAL wording, which is what
+  // "is this the same request" should compare. These were embedded above as
+  // part of the normal scoring work, so the link layer costs no API calls.
   const goalVectors = []
   const goalIds = []
   for (let gi = 0; gi < items.length; gi++) {
-    goalVectors.push(vectors[goalIndex.get(gi)])
+    const lastVi = versionsOf[gi].length - 1
+    goalVectors.push(vectors[versionIndex.get(`${gi}:${lastVi}`)])
     goalIds.push(items[gi].goalId)
   }
 
@@ -348,12 +373,18 @@ export async function scoreGoals(items, options = {}) {
   const worst = []
   for (let gi = 0; gi < items.length; gi++) {
     const goal = items[gi]
-    const goalVec = vectors[goalIndex.get(gi)]
+    const versions = versionsOf[gi]
     const turnsOut = []
     for (let ti = 0; ti < (goal.turns ?? []).length; ti++) {
       const turn = goal.turns[ti]
+      const excluded = turn.excluded ?? null
       const base = {
-        turn: ti,
+        // The turn's own identity (the global `turn/end` number), not its
+        // position in this goal's array. The live path looks turns up by that
+        // number, and a session with several goals re-starts the array at 0 for
+        // each one — using the position would mismatch the two views and make
+        // the fallback silently find nothing.
+        turn: turn.index ?? ti,
         calls: turn.calls ?? 0,
         failed: turn.failed ?? 0,
         failureRate: turn.calls ? Math.round((turn.failed / turn.calls) * 1000) / 1000 : 0,
@@ -361,20 +392,60 @@ export async function scoreGoals(items, options = {}) {
         preview: turnText(turn).text.slice(0, 160).replace(/\n/g, ' ')
       }
       if (!scorable.get(`${gi}:${ti}`)) {
-        turnsOut.push({ ...base, distance: null, scorable: false })
+        turnsOut.push({
+          ...base,
+          distance: null,
+          scorable: false,
+          excluded,
+          // Version attribution survives exclusion: the segment counts still
+          // add up, only the distance is withheld.
+          objectiveVersion: turn.versionIndex ?? 0
+        })
         continue
       }
-      const vi = turnIndex.get(`${gi}:${ti}`)
-      const dist = cosineDistance(goalVec, vectors[vi])
-      const entry = { ...base, distance: Math.round(dist * 10000) / 10000, scorable: true }
+      const vi = turn.versionIndex ?? 0
+      const goalVec = vectors[versionIndex.get(`${gi}:${Math.min(vi, versions.length - 1)}`)]
+      const dist = cosineDistance(goalVec, vectors[turnIndex.get(`${gi}:${ti}`)])
+      const entry = {
+        ...base,
+        distance: Math.round(dist * 10000) / 10000,
+        scorable: true,
+        excluded: null,
+        objectiveVersion: vi
+      }
       turnsOut.push(entry)
-      worst.push({ goalId: goal.goalId, objective: (goal.objective ?? '').slice(0, 120), ...entry })
+      worst.push({
+        goalId: goal.goalId,
+        objective: String((versions[vi] ?? versions[versions.length - 1]).objective ?? '').slice(0, 120),
+        ...entry
+      })
     }
     const dists = turnsOut.filter(t => t.distance !== null).map(t => t.distance)
     const mean = dists.length ? dists.reduce((a, b) => a + b, 0) / dists.length : 0
+
+    // One row per objective version: its own mean, its own turn slice. After an
+    // edit, "drift before" and "drift after" are different diagnoses — before
+    // means the agent missed the original ask; after means it missed the NEW
+    // one. Averaging them together erases exactly that distinction.
+    const versionRows = versions.map((v, vi) => {
+      const vd = turnsOut.filter(t => t.objectiveVersion === vi && typeof t.distance === 'number').map(t => t.distance)
+      return {
+        revision: v.revision ?? null,
+        objective: String(v.objective ?? '').slice(0, 400),
+        at: v.at ?? null,
+        turns: turnsOut.filter(t => t.objectiveVersion === vi).length,
+        scorableTurns: vd.length,
+        meanDistance: vd.length ? Math.round((vd.reduce((a, b) => a + b, 0) / vd.length) * 10000) / 10000 : null
+      }
+    })
+
     scored.push({
       goalId: goal.goalId,
       objective: (goal.objective ?? '').slice(0, 400),
+      // The wording(s) this goal was scored against. More than one means the
+      // objective was edited mid-flight and distances follow it.
+      versions: versionRows,
+      edited: versionRows.length > 1,
       source: goal.source,
       completed: goal.completed,
       cwd: goal.cwd,
@@ -386,6 +457,24 @@ export async function scoreGoals(items, options = {}) {
       sessionStartedAt: goal.turns?.[0]?.started ?? null,
       turnCount: turnsOut.length,
       scorableTurns: dists.length,
+      // Why the denominator shrank. `pre-goal` / `paused` / `post-complete`
+      // turns happened while this objective was not the thing being served;
+      // `tool-only` turns have no prose to compare. All of them keep their
+      // tool failures. An explicit goal usually covers a slice of its session,
+      // so the breakdown is shown rather than folded into one number.
+      excludedBy: turnsOut.reduce((acc, t) => {
+        const why = t.excluded ?? (t.scorable ? null : 'tool-only')
+        if (why) acc[why] = (acc[why] ?? 0) + 1
+        return acc
+      }, {}),
+      // A mean over one or two turns is a rank hint, not a measurement: the
+      // bands below would otherwise print "聚焦" with the confidence of a
+      // thirty-turn sample. Flagged so the UI says how thin the sample is.
+      lowSample: dists.length < 3,
+      // Turns kept out of the distance (paused / post-complete / pre-goal /
+      // tool-only). Reported, never hidden: the work happened, it just must
+      // not count as drift from this objective.
+      excludedTurns: turnsOut.filter(t => t.excluded).length,
       failedCalls: goal.failedCalls ?? 0,
       totalCalls: goal.totalCalls ?? 0,
       meanDistance: Math.round(mean * 10000) / 10000,

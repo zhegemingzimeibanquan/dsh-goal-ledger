@@ -11,7 +11,17 @@
  * it. That keeps a plaintext secret out of `dsh-goal-ledger/config.json`.
  */
 
-export const DEFAULT_BASE_URL = 'https://ark.cn-beijing.volces.com/api/coding/v3'
+/**
+ * Default embedding endpoint.
+ *
+ * Volcengine moved the coding-plan embedding route to the Agent Plan endpoint
+ * (`/api/plan/v3`) and keys are endpoint-bound: a CodingPlan key on the old
+ * `coding/v3` returns 401, and the older key on `plan/v3` returns
+ * InvalidEndpointOrModel. The default had to follow, otherwise a fresh install
+ * ships a pairing that cannot authenticate at all. The legacy pairing stays
+ * available as its own preset below rather than being silently dropped.
+ */
+export const DEFAULT_BASE_URL = 'https://ark.cn-beijing.volces.com/api/plan/v3'
 export const DEFAULT_MODEL = 'doubao-embedding-vision'
 export const DEFAULT_KEY_ENV = 'VOLCENGINE_CODING_PLAN_API_KEY'
 export const DEFAULT_BATCH_SIZE = 4
@@ -21,7 +31,14 @@ export const MAX_BATCH = 10
 export const PRESETS = [
   {
     id: 'volcengine',
-    label: '火山方舟（coding plan）',
+    label: '火山方舟（Agent Plan）',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/plan/v3',
+    model: 'doubao-embedding-vision',
+    keyEnv: 'VOLCENGINE_CODING_PLAN_API_KEY'
+  },
+  {
+    id: 'volcengine-coding',
+    label: '火山方舟（旧 coding plan 端点）',
     baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3',
     model: 'doubao-embedding-vision',
     keyEnv: 'VOLCENGINE_CODING_PLAN_API_KEY'

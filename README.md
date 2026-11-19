@@ -13,7 +13,7 @@ DSH 把每个会话完整记录在 `$DSH_HOME/sessions/` 下（目标、每轮�
 
 ## 为什么失败聚类比距离更可靠
 
-在真实数据上跑出来的对比（27 个目标 / 203 轮 / 6105 次调用 / 81 次失败）：
+在真实数据上跑出来的对比（2026-11-19 实测：374 个会话 / 212 个目标 / 609 轮 / 19588 次调用 / 224 次失败）：
 
 | 信号 | 可靠性 | 原因 |
 |---|---|---|
@@ -34,6 +34,29 @@ embedding 距离衡量的是「目标与输出的字面语义分离度」，有�
 
 纯工具调用轮次（无文字输出）已被标记 `scorable: false` 并排除在均值外 —— 它们的向量没有意义，算进去会显示为「最大漂移」。
 
+## 改过目标之后，距离对照的是哪句话
+
+目标中途被修改时，「有没有跑偏」这个问题必须有明确答案：对照**当时生效的那句原文**，而不是永远对照第一句。
+
+DSH 的会话日志里 `goal/change` 有五种 operation（实测 2026-11-19：create / edit / pause / resume / complete）。早期版本只认 create 和 complete，于是**改过目标之后的每一轮都在跟旧措辞比** —— 那是这份台账最大的假阳性来源。现在的处理：
+
+| 事件 | 处理 |
+|---|---|
+| `create` | 建立目标，版本 1 |
+| `edit` | **只有原文真的变了才新起一个版本**（真实数据里两次 edit 都只把 revision 从 4 推到 5、文本没动，那种不算换锚点） |
+| `pause` / `resume` | 记录暂停时间窗；暂停期间的轮次不参与距离 |
+| `complete` | 记录完成时间；之后的轮次不参与距离 |
+
+打分时每个版本各嵌入一次，每轮对照它开始时所处的版本。「改前漂移」和「改后漂移」是两种不同的诊断 —— 前者说明 agent 没服务原始要求，后者说明 agent 没服务**新**要求，平均成一个数正好抹掉这个区别，所以漂移表按段分别列出，并标出哪一段是现行原文。
+
+**排除只作用于距离，不作用于事实**：被排除的轮次仍然归属这个目标，它们的工具失败照常进入失败聚类。分母缩小的原因在行上写清楚（目标建立前 / 暂停中 / 完成后 / 纯工具轮）。带 `*` 的平均值参与样本不足 3 轮，只当线索 —— 实测一个显式目标常常只覆盖它所在会话的一小段（6 个显式目标 / 63 轮里只有 11 轮可计分），这正常，但读数必须知道自己薄。
+
+**一个更严重的连带修复**：一个会话可以有多个目标（实测 create → complete → create → edit → pause → resume → complete，revision 1→8）。旧解析把**整个会话的轮次全挂到最后一个目标上**，于是前一个已完成的目标拿到 0 轮、被当作空目标丢弃 —— 它不但进不了漂移表，它的**工具失败也从聚类里消失了**。现在按时间窗归属，两个目标各拿各的轮次与失败。
+
+**创建目标的那一轮参与打分**：`create_goal` 往往在一次轮次进行中间发生（实测该轮开始时间早于 create 事件 12 秒）。按「开始时间」硬切会把这轮判成「目标建立前」而排除掉，但那正是确立目标的工作本身；所以排除按**重叠**判断 —— 只有整轮都在 create 之前结束才算 pre-goal。
+
+**实时纠正同一条链路**：`LiveScorer` 也折叠 `goal/change`，改目标后重锚并作废缓存向量（编辑发生在 embed 请求在飞期间也不会把旧向量的结果记到新锚点上），pause / complete 之后不再打扰。但**普通用户消息永远不会重锚** —— 锚点跟着对话走等于让漂移不可检测，这是刻意的设计边界。
+
 ## 安装
 
 ### 从插件市场装（推荐）
@@ -41,7 +64,7 @@ embedding 距离衡量的是「目标与输出的字面语义分离度」，有�
 DSH 的插件市场读取你**自己配置的索引地址**。本插件已发布到 npm，索引随包提供，在 设置 → 插件 → 发现（Discover）里添加：
 
 ```
-https://unpkg.com/dsh-goal-ledger@0.4.1/market-index.json
+https://unpkg.com/dsh-goal-ledger@0.5.0/market-index.json
 ```
 
 然后在市场里搜索「目标台账」或 `dsh-goal-ledger` 安装即可。
@@ -144,12 +167,14 @@ Canvas 2D 实时绘制（无图表库，无动画依赖）：
 
 | 项 | 默认值 |
 |---|---|
-| base URL | `https://ark.cn-beijing.volces.com/api/coding/v3` |
+| base URL | `https://ark.cn-beijing.volces.com/api/plan/v3` |
 | model | `doubao-embedding-vision`（2048 维） |
 | key 环境变量 | `VOLCENGINE_CODING_PLAN_API_KEY` |
 | 批量大小 | 4（上限 10） |
 
-任何兼容 OpenAI `POST {baseUrl}/embeddings` 的端点都能用，内置火山方舟 / OpenAI / 硅基流动 / 阿里百炼四个预设，也可自定义。
+任何兼容 OpenAI `POST {baseUrl}/embeddings` 的端点都能用，内置火山方舟（Agent Plan / 旧 coding plan）/ OpenAI / 硅基流动 / 阿里百炼五个预设，也可自定义。
+
+**端点与 key 是绑定的**：火山把 coding plan 的 embedding 路由迁到了 `/api/plan/v3`，旧 `coding/v3` 配 CodingPlan key 返回 **401**，反过来旧 key 配新端点返回 `InvalidEndpointOrModel`。默认值跟着迁了，旧端点保留为独立预设 —— 不是悄悄换掉。认证失败先怀疑配对，再怀疑 key 本身。
 
 **配置里只存 key 的变量名，不存 key 本身**。key 解析顺序：环境变量 → `$DSH_HOME/.credentials.yaml` 的 `refs:`。所以 `config.json` 可以放心备份或分享。
 
@@ -175,12 +200,13 @@ src/correction.js     漂移纠正：滞后判定、冷却、实时打分（Live
 test/smoke.mjs        冒烟测试：解析 + 聚类，跑真实会话，不需要 DSH 运行
 test/client-render.mjs 渲染测试：在 jsdom + 真 React 里挂载设置页组件，断言每个标签页都画出内容
 test/correction.mjs   纠正决策逻辑 + 动态配置路由，离线
+test/goal-versions.mjs 目标版本与阶段感知：edit 重锚、pause/complete/pre-goal 排除、多目标归属、实时重锚，离线合成事件 + 真实日志回环
 test/correction-wiring.mjs 接线测试：用形状一致的假 ctx 驱动 apply()，验证纠正文本真的到达提示词
 test/render-field.mjs 把漂移场渲染成 PNG，用真实 snapshot 数据
 test/full.mjs         全链路：解析 → 聚类 → 真实 embedding 调用
 ```
 
-### 五个必须知道的实现陷阱
+### 六个必须知道的实现陷阱
 
 写这个插件时踩到、并已在代码里注释说明的：
 
@@ -193,6 +219,8 @@ test/full.mjs         全链路：解析 → 聚类 → 真实 embedding 调用
 4. **`ctx.systemPrompt.section()` 的 `text()` 拿不到会话身份**。它是个无参 thunk，全局注册时无法知道这次组装是给哪个会话的 —— 只能靠「猜」哪个 pending 最可能，多会话并发时必然错。正确做法是把 section 注册到 **`agent.ctx`（agent 作用域）**，每个 agent 各注册一份，闭包里直接捕获 `sessionId`，销毁时自动解绑。这也正是 agent preset 用的同一个接缝。
 
 5. **DSH 的服务是属性访问，事件 payload 是对象**。写宿主接线时想当然地用了 `ctx.get('agents')` 和 `agents.on('agent/created', agent => …)` —— 两个都是错的：Cordis 里服务挂在 `ctx.agents` / `agent.ctx.systemPrompt` 上（`ctx.get` 在整个 DSH 代码库里不存在），而 `agent/created` 的 payload 是 `{ agent, source }`，`agent/disposed` 是 `{ agent }`。错的结果是**整条纠正链路静默不挂载**：不抛异常、不打日志，功能就是不生效。`test/correction-wiring.mjs` 用形状一致的假 ctx 驱动 `apply()`，把这两处各自注入回去验证过，测试都会红。
+
+6. **`goal/change` 有五种 operation，只认两种会静默错两处**。漏 `edit` → 改过目标后每轮都对照旧措辞，全部判成漂移（假阳性）；漏 pause/resume/complete 的时间窗 + 把轮次全挂到最后一个目标 → 已完成的目标拿到 0 轮被当空目标丢弃，**它的工具失败也从聚类里消失**。两种都没有报错。见「改过目标之后，距离对照的是哪句话」与 `test/goal-versions.mjs`。
 
 另外客户端沙箱有两点约束：`fetch` 被替换成 trap（须用 `window.fetch`），且动态 client realm 没有全局 timer（需 `inject: ['timer']`）。动画这里用 `requestAnimationFrame`，页面自己提供，不受这条限制。
 
@@ -234,8 +262,6 @@ npm run test:render-field    # 读真实 snapshot.json，输出 drift-field.png
 
 ### 发布新版本
 
-### 发布新版本
-
 顺序很重要：**先提交、再打 tag、最后发布**。反过来的话，npm 上的内容和 tag 指向的代码会对不上，而这件事没有任何工具会报错——`test/published-matches-tag.mjs` 就是为它写的。
 
 `market-index.json` 随包发布，所以索引里记的版本号与 manifest 的版本号必须是同一个事实的两次记录。
@@ -249,7 +275,7 @@ node scripts/bump-version.cjs 0.2.3
 
 # 3. 校验，并跑一遍全量测试
 npm run test:manifest
-npm test && npm run test:correction && npm run test:render
+npm test && npm run test:correction && npm run test:versions && npm run test:render
 
 # 4. 提交，打 tag（与 package.json 版本一致，带 v 前缀）
 git add -A && git commit -m "release: v0.2.3"
