@@ -113,15 +113,17 @@ const configPayload = {
     baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3',
     model: 'doubao-embedding-vision',
     keyEnv: 'VOLCENGINE_CODING_PLAN_API_KEY',
-    batchSize: 4
+    batchSize: 4,
+    requestsPerMinute: 30
   },
-  defaults: { enabled: true, baseUrl: '', model: '', keyEnv: '', batchSize: 4 },
+  defaults: { enabled: true, baseUrl: '', model: '', keyEnv: '', batchSize: 4, requestsPerMinute: 30 },
   presets: [
     { id: 'volcengine', label: '火山方舟（coding plan）', baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3', model: 'doubao-embedding-vision', keyEnv: 'VOLCENGINE_CODING_PLAN_API_KEY' },
     { id: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'text-embedding-3-small', keyEnv: 'OPENAI_API_KEY' },
     { id: 'custom', label: '自定义（任意 OpenAI 兼容端点）', baseUrl: '', model: '', keyEnv: '' }
   ],
   maxBatch: 10,
+  maxRpm: 600,
   warnings: [],
   keySource: 'credentials',
   keyConfigured: true,
@@ -453,6 +455,7 @@ check('config shows current model', /doubao-embedding-vision/.test(text()))
 check('config key badge', /key：credentials ✓/.test(text()))
 check('config never shows a key value', !/sk-[A-Za-z0-9]{10,}/.test(text()))
 check('preset list rendered', window.document.querySelectorAll('select option').length >= 3)
+check('rate limit field rendered', /每分钟请求上限/.test(text()))
 
 // Edit the model, then probe: the draft must reach /probe, not the saved config.
 const modelInput = [...window.document.querySelectorAll('input.gl-input')]
@@ -486,6 +489,7 @@ if (modelInput) {
   })
   const putReq = requests.filter(r => r.path.endsWith('/config') && r.method === 'PUT')
   check('save called PUT /config', putReq.length === 1)
+  check('save carries the rate limit', /"requestsPerMinute":30/.test(putReq[0]?.body ?? ''))
   check('save confirmation shown', /已保存/.test(text()))
 }
 

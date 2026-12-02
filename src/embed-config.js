@@ -11,6 +11,8 @@
  * it. That keeps a plaintext secret out of `dsh-goal-ledger/config.json`.
  */
 
+import { DEFAULT_RPM, MAX_RPM, MIN_RPM } from './rate-limit.js'
+
 /**
  * Default embedding endpoint.
  *
@@ -27,6 +29,15 @@ export const DEFAULT_KEY_ENV = 'VOLCENGINE_CODING_PLAN_API_KEY'
 export const DEFAULT_BATCH_SIZE = 4
 /** Provider cap shared by the OpenAI-compatible batch endpoints. */
 export const MAX_BATCH = 10
+/**
+ * Requests per minute for the shared bucket (see src/rate-limit.js).
+ *
+ * 30 is deliberately well below the observed 429 threshold: a real run pushes
+ * ~2 requests/second when unpaced, which is why the account got throttled
+ * mid-analysis. Raising this is a user choice; the retry + penalty path still
+ * covers a burst that slips through.
+ */
+export const DEFAULT_REQUESTS_PER_MINUTE = DEFAULT_RPM
 
 export const PRESETS = [
   {
@@ -78,7 +89,8 @@ export const DEFAULT_CONFIG = {
   baseUrl: DEFAULT_BASE_URL,
   model: DEFAULT_MODEL,
   keyEnv: DEFAULT_KEY_ENV,
-  batchSize: DEFAULT_BATCH_SIZE
+  batchSize: DEFAULT_BATCH_SIZE,
+  requestsPerMinute: DEFAULT_REQUESTS_PER_MINUTE
 }
 
 const URL_RE = /^https?:\/\/[^\s]+$/i
@@ -106,7 +118,10 @@ export function applyConfigPatch(current, patch) {
     baseUrl: trimmed(base.baseUrl) || DEFAULT_BASE_URL,
     model: trimmed(base.model) || DEFAULT_MODEL,
     keyEnv: trimmed(base.keyEnv) || DEFAULT_KEY_ENV,
-    batchSize: Number.isInteger(base.batchSize) ? base.batchSize : DEFAULT_BATCH_SIZE
+    batchSize: Number.isInteger(base.batchSize) ? base.batchSize : DEFAULT_BATCH_SIZE,
+    requestsPerMinute: Number.isInteger(base.requestsPerMinute)
+      ? base.requestsPerMinute
+      : DEFAULT_REQUESTS_PER_MINUTE
   }
   const errors = []
   const src = patch && typeof patch === 'object' ? patch : {}
@@ -137,6 +152,13 @@ export function applyConfigPatch(current, patch) {
     if (!Number.isInteger(n) || n < 1 || n > MAX_BATCH) {
       errors.push(`batchSize 必须是 1..${MAX_BATCH} 的整数`)
     } else next.batchSize = n
+  }
+
+  if ('requestsPerMinute' in src) {
+    const n = Number(src.requestsPerMinute)
+    if (!Number.isInteger(n) || n < MIN_RPM || n > MAX_RPM) {
+      errors.push(`requestsPerMinute 必须是 ${MIN_RPM}..${MAX_RPM} 的整数（每分钟请求数）`)
+    } else next.requestsPerMinute = n
   }
 
   if ('enabled' in src) next.enabled = Boolean(src.enabled)

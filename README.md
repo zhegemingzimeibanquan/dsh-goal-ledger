@@ -64,7 +64,7 @@ DSH 的会话日志里 `goal/change` 有五种 operation（实测 2026-11-19：c
 DSH 的插件市场读取你**自己配置的索引地址**。本插件已发布到 npm，索引随包提供，在 设置 → 插件 → 发现（Discover）里添加：
 
 ```
-https://unpkg.com/dsh-goal-ledger@0.5.0/market-index.json
+https://unpkg.com/dsh-goal-ledger@0.5.1/market-index.json
 ```
 
 然后在市场里搜索「目标台账」或 `dsh-goal-ledger` 安装即可。
@@ -171,6 +171,7 @@ Canvas 2D 实时绘制（无图表库，无动画依赖）：
 | model | `doubao-embedding-vision`（2048 维） |
 | key 环境变量 | `VOLCENGINE_CODING_PLAN_API_KEY` |
 | 批量大小 | 4（上限 10） |
+| 每分钟请求上限 | 30（范围 1–600） |
 
 任何兼容 OpenAI `POST {baseUrl}/embeddings` 的端点都能用，内置火山方舟（Agent Plan / 旧 coding plan）/ OpenAI / 硅基流动 / 阿里百炼五个预设，也可自定义。
 
@@ -186,6 +187,13 @@ Canvas 2D 实时绘制（无图表库，无动画依赖）：
 
 - 单次请求最多 **10** 条文本（超了返回 400）
 - 大批量在本机偶发响应截断（`IncompleteRead` / aborted）→ 自动重试 3 次并逐次减半 batch
+- **429 `AccountRateLimitExceeded` 是账号级频率限制**，不是 key 或模型错误。插件现在做三件事：
+  - 遵守 `Retry-After`，没有就指数退避 + 抖动，瞬时 429 不再让整轮分析失败；
+  - 所有会话和分析共用一个**令牌桶**（默认 30 请求/分钟，设置页可改），会话数不再直接放大 QPS；
+  - 已算出的向量按内容哈希落盘（`$DSH_HOME/dsh-goal-ledger/embed-cache.json`），失败的运行下次从第一个未嵌入的文本继续，而不是重放前 N 条再撞一次限流。
+
+  `429` 重试耗尽后才会报「嵌入打分失败」，此时失败聚类照常可用。改动限速后**重新分析**生效。
+  想彻底避开账号配额，可以换成独立 key 的 OpenAI / 硅基流动 / 阿里百炼端点，或用本地嵌入模型（插件支持任意 OpenAI 兼容端点）。
 
 ## 架构
 
@@ -195,7 +203,9 @@ lib/client.js         客户端半侧：设置页 UI + 漂移场 Canvas 渲染
 src/session-reader.js 会话日志解析（zstd 帧拆分、目标/轮次抽取）
 src/failure-cluster.js 失败聚类（错误签名归一 + 分类）
 src/embed-config.js   embedding 配置校验 / 预设 / 持久化形状
-src/distance.js       embedding 打分（余弦距离）+ 连通性探测
+src/distance.js       embedding 打分（余弦距离）+ 退避重试 + 连通性探测
+src/rate-limit.js     全局限速令牌桶（分析 + 实时打分共用），429 时整体暂停
+src/vector-cache.js   内容哈希向量缓存（断点续跑 + 重跑免请求）
 src/correction.js     漂移纠正：滞后判定、冷却、实时打分（LiveScorer）、提示文本生成
 test/smoke.mjs        冒烟测试：解析 + 聚类，跑真实会话，不需要 DSH 运行
 test/client-render.mjs 渲染测试：在 jsdom + 真 React 里挂载设置页组件，断言每个标签页都画出内容
@@ -204,6 +214,7 @@ test/goal-versions.mjs 目标版本与阶段感知：edit 重锚、pause/complet
 test/correction-wiring.mjs 接线测试：用形状一致的假 ctx 驱动 apply()，验证纠正文本真的到达提示词
 test/render-field.mjs 把漂移场渲染成 PNG，用真实 snapshot 数据
 test/full.mjs         全链路：解析 → 聚类 → 真实 embedding 调用
+test/embed-resilience.mjs 嵌入容错：429 退避、永久 4xx、缓存、断点续跑、令牌桶，离线假端点
 ```
 
 ### 六个必须知道的实现陷阱
@@ -232,7 +243,7 @@ test/full.mjs         全链路：解析 → 聚类 → 真实 embedding 调用
 |---|---|---|
 | GET | `/status` | 缓存快照 + embedding 配置状态 |
 | GET | `/config` | 解析后的配置 + 预设（**不含 key**，只有变量名） |
-| PUT | `/config` | `{baseUrl?, model?, keyEnv?, batchSize?, enabled?}`，非法值整体拒绝 |
+| PUT | `/config` | `{baseUrl?, model?, keyEnv?, batchSize?, requestsPerMinute?, enabled?}`，非法值整体拒绝 |
 | POST | `/probe` | 用一条短文本探测端点，返回是否连通 + 维度 |
 | POST | `/analyze` | `{cwdFilter?, limit?, embed?}` 运行分析 |
 | GET | `/clusters` | 仅失败聚类（不调 embedding，快速免费） |
@@ -245,6 +256,7 @@ test/full.mjs         全链路：解析 → 聚类 → 真实 embedding 调用
 npm install                  # 装 devDependencies（react / react-dom / jsdom）
 npm run test:render          # 渲染回归测试，离线，不需要 DSH 运行
 npm run test:correction      # 纠正逻辑 + 动态配置路由，离线
+npm run test:resilience      # 嵌入容错（429 / 缓存 / 断点续跑 / 限速），离线
 npm run test:manifest        # 用 DSH 自己的校验器验证 manifest 与 market-index
 npm test                     # 冒烟测试，直接跑真实会话
 npm run test:full            # 全链路（会真实调用 embedding API）
@@ -275,7 +287,7 @@ node scripts/bump-version.cjs 0.2.3
 
 # 3. 校验，并跑一遍全量测试
 npm run test:manifest
-npm test && npm run test:correction && npm run test:versions && npm run test:render
+npm test && npm run test:correction && npm run test:versions && npm run test:render && npm run test:resilience
 
 # 4. 提交，打 tag（与 package.json 版本一致，带 v 前缀）
 git add -A && git commit -m "release: v0.2.3"

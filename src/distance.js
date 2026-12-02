@@ -172,9 +172,9 @@ function cmpStr(a, b) {
  * Exported for the live path: drift correction scores one turn at a time
  * between turns, and cannot wait for a full-batch analysis run.
  */
-export async function embedTexts({ baseUrl = DEFAULT_BASE_URL, model = DEFAULT_MODEL, key, texts }) {
+export async function embedTexts({ baseUrl = DEFAULT_BASE_URL, model = DEFAULT_MODEL, key, texts, ...options }) {
   if (!key) throw new Error('missing API key for embeddings')
-  return embedBatch(baseUrl, key, model, texts.slice(0, MAX_BATCH))
+  return embedBatch(baseUrl, key, model, texts.slice(0, MAX_BATCH), options)
 }
 
 /** What a turn actually delivered, and whether it is scorable at all. */
@@ -189,10 +189,55 @@ export function turnText(turn) {
   return { text: text.slice(0, 6000), scorable: true }
 }
 
-async function postJson(url, key, payload, { timeoutMs = 90000, retries = 3 } = {}) {
+/**
+ * Backoff for a transient failure: exponential, capped, with jitter so retries
+ * from many sessions (or several plugin instances) do not synchronise into
+ * another burst.
+ */
+export function backoffDelay(attempt, baseMs = 800, maxMs = 30000) {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt)))
+  const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(exp / 4)))
+  return Math.min(maxMs, exp + jitter)
+}
+
+/**
+ * Parse `Retry-After`: either seconds (`"12"`) or an HTTP date.
+ *
+ * The provider's 429 says "wait a short moment" and does not always send the
+ * header; when it does, obeying it is the difference between one retry and a
+ * whole run of failed retries. A missing or malformed value returns null.
+ */
+export function parseRetryAfter(value, nowMs = Date.now()) {
+  if (value === null || value === undefined) return null
+  const text = String(value).trim()
+  if (!text) return null
+  const seconds = Number(text)
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000)
+  const at = Date.parse(text)
+  if (Number.isFinite(at)) return Math.max(0, at - nowMs)
+  return null
+}
+
+/**
+ * POST one JSON payload with retries.
+ *
+ * Only transient failures retry: 429, 408 and 5xx. Any other 4xx is a request
+ * problem (bad key, wrong model, over the input cap) and retrying cannot fix
+ * it — it throws `permanent` immediately. `limiter` is spent once per HTTP
+ * attempt, including retries, so a 429 storm cannot outrun the bucket, and a
+ * 429 also pauses every other caller via `limiter.penalize`.
+ */
+async function postJson(url, key, payload, {
+  timeoutMs = 90000,
+  retries = 4,
+  baseDelayMs = 800,
+  maxDelayMs = 30000,
+  limiter = null
+} = {}) {
   const body = JSON.stringify(payload)
   let lastErr
   for (let attempt = 0; attempt < retries; attempt++) {
+    await limiter?.acquire()
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
@@ -204,21 +249,32 @@ async function postJson(url, key, payload, { timeoutMs = 90000, retries = 3 } = 
       })
       if (!res.ok) {
         const detail = (await res.text()).slice(0, 400)
-        // A 4xx is a request problem; retrying cannot fix it.
         const err = new Error(`HTTP ${res.status}: ${detail}`)
-        err.permanent = true
+        err.status = res.status
+        const retryable = res.status === 429 || res.status === 408 || res.status >= 500
+        if (retryable) {
+          // Parse here, while the response headers are still in hand.
+          const retryAfter = parseRetryAfter(res.headers.get('retry-after'))
+          if (retryAfter !== null) err.delayMs = Math.min(retryAfter, 60000)
+        } else {
+          err.permanent = true
+        }
         throw err
       }
       return await res.json()
     } catch (err) {
       lastErr = err
       if (err.permanent) throw err
-      if (attempt + 1 < retries) await new Promise(r => setTimeout(r, 600 * (attempt + 1)))
+      if (typeof err.delayMs !== 'number') err.delayMs = backoffDelay(attempt, baseDelayMs, maxDelayMs)
+      if (err.status === 429) limiter?.penalize(err.delayMs)
+      if (attempt + 1 < retries) await new Promise(r => setTimeout(r, err.delayMs))
     } finally {
       clearTimeout(timer)
     }
   }
-  throw new Error(`network error after ${retries} tries: ${lastErr?.message ?? lastErr}`)
+  // The last attempt's own error carries the provider's status and body, which
+  // is what the panel shows; a synthetic "network error" would hide the 429.
+  throw lastErr ?? new Error(`embedding request failed after ${retries} tries`)
 }
 
 async function embedBatch(baseUrl, key, model, texts, options = {}) {
@@ -290,9 +346,17 @@ export function goalVersions(goal) {
  * embedded and never enter the mean — the embed call would be wasted and the
  * distance meaningless. Their tool failures still count upstream.
  *
+ * Vectors already in `options.cache` are reused and never requested again, so
+ * a run interrupted by a rate limit resumes near where it stopped instead of
+ * replaying its first N texts. The cache is also what keeps a routine re-run
+ * nearly free.
+ *
  * @param items        goals from collectGoals()
  * @param options.key  API key
  * @param options.baseUrl / options.model / options.batchSize endpoint overrides
+ * @param options.cache VectorCache (content-hash → vector), optional
+ * @param options.limiter RateLimiter shared with the live path, optional
+ * @param options.retries HTTP attempts per batch (includes the first try)
  * @param options.onProgress optional (done, total) callback
  */
 export async function scoreGoals(items, options = {}) {
@@ -301,6 +365,11 @@ export async function scoreGoals(items, options = {}) {
     model = DEFAULT_MODEL,
     key,
     batchSize = DEFAULT_BATCH_SIZE,
+    cache = null,
+    limiter = null,
+    retries = 5,
+    baseDelayMs = 800,
+    maxDelayMs = 30000,
     onProgress
   } = options
   if (!key) throw new Error('missing API key for embeddings')
@@ -324,18 +393,43 @@ export async function scoreGoals(items, options = {}) {
 
   const vectors = new Array(work.length)
   let dim = 0
+
+  // Prefetch from the cache: hits cost no request and no rate-limit token.
+  const missing = []
+  let resolved = 0
+  for (let i = 0; i < work.length; i++) {
+    if (cache) {
+      const hit = cache.get(cache.keyFor(baseUrl, model, work[i].text))
+      if (hit) {
+        vectors[i] = hit
+        dim = hit.length
+        resolved += 1
+        continue
+      }
+    }
+    missing.push(i)
+  }
+  onProgress?.(resolved, work.length)
+
   let batch = Math.max(1, Math.min(batchSize, MAX_BATCH))
   let start = 0
-  while (start < work.length) {
-    const chunk = work.slice(start, start + batch)
+  while (start < missing.length) {
+    const chunk = missing.slice(start, start + batch)
     try {
-      const vecs = await embedBatch(baseUrl, key, model, chunk.map(c => c.text))
+      const vecs = await embedBatch(
+        baseUrl, key, model,
+        chunk.map(i => work[i].text),
+        { limiter, retries, baseDelayMs, maxDelayMs }
+      )
       for (let i = 0; i < vecs.length; i++) {
-        vectors[start + i] = vecs[i]
-        dim = vecs[i].length
+        const vector = vecs[i]
+        vectors[chunk[i]] = vector
+        dim = vector.length
+        if (cache) cache.set(cache.keyFor(baseUrl, model, work[chunk[i]].text), vector)
       }
       start += chunk.length
-      onProgress?.(start, work.length)
+      resolved += chunk.length
+      onProgress?.(resolved, work.length)
     } catch (err) {
       const msg = String(err?.message ?? err)
       // Absorb both the hard input cap and truncated reads by shrinking.
@@ -345,7 +439,7 @@ export async function scoreGoals(items, options = {}) {
         await new Promise(r => setTimeout(r, 400))
         continue
       }
-      throw new Error(`embedding failed at offset ${start}: ${msg}`)
+      throw new Error(`embedding failed at offset ${chunk[0]} (${start}/${missing.length} uncached): ${msg}`)
     }
   }
 
